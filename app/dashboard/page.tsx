@@ -177,8 +177,10 @@ export default function DashboardPage() {
         query = query.eq("user_id", currentUser.id);
       }
 
-      // Sort by 'tanggal' in descending order (newest first)
-      query = query.order("tanggal", { ascending: false });
+      // Sort by 'tanggal' and 'created_at' in descending order (newest first)
+      query = query
+        .order("tanggal", { ascending: false })
+        .order("created_at", { ascending: false });
 
       const { data, error } = await query;
       if (error) {
