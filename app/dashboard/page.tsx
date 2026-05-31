@@ -108,107 +108,123 @@ export default function DashboardPage() {
   }, [selectedUserEmail, currentUser]);
 
   useEffect(() => {
-    const getUser = async () => {
-      const { data } = await supabase.auth.getSession();
-      if (data.session) {
-        setCurrentUser(data.session.user);
-        setSelectedUserEmail(data.session.user.email || null);
-      } else {
+    const initDashboard = async () => {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const session = sessionData.session;
+
+      if (!session) {
         window.location.href = "/login";
-      }
-    };
-    getUser();
-  }, []);
-
-  useEffect(() => {
-    if (!currentUser) return;
-    const fetchAllUsers = async () => {
-      const { data } = await supabase
-        .from("profiles")
-        .select("id, email, nama");
-      if (data) {
-        const isMeInList = data.some((u) => u.email === currentUser.email);
-        let usersList = [...data];
-        if (!isMeInList) {
-          usersList.push({
-            id: currentUser.id,
-            email: currentUser.email || "",
-            nama:
-              currentUser.user_metadata?.nama ||
-              currentUser.email?.split("@")[0] ||
-              "Saya",
-          });
-        }
-        setAllUsers(usersList);
-      }
-    };
-    fetchAllUsers();
-  }, [currentUser]);
-
-  useEffect(() => {
-    if (!currentUser?.id) return; // Guard clause for user ID
-    // console.log("Fetching transactions for user:", currentUser.id);
-    fetchTransactions();
-    const channel = supabase
-      .channel("transactions_realtime_global")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "transactions" },
-        () => fetchTransactions(),
-      )
-      .subscribe();
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [currentUser?.id, selectedUserEmail, filterType, customDate]);
-
-  const fetchTransactions = async () => {
-    try {
-      setLoading(true);
-      setTransactions([]); // Reset transactions before fetching
-
-      let query = supabase.from("transactions").select("*");
-
-      // Always apply user_id filter based on selectedUserEmail or currentUser.id
-      const targetUser = allUsers.find((u) => u.email === selectedUserEmail);
-      if (targetUser) {
-        query = query.eq("user_id", targetUser.id);
-      } else if (currentUser?.id) {
-        query = query.eq("user_id", currentUser.id);
-      }
-
-      // Sort by 'tanggal' and 'created_at' in descending order (newest first)
-      query = query
-        .order("tanggal", { ascending: false })
-        .order("created_at", { ascending: false });
-
-      const { data, error } = await query;
-      if (error) {
-        console.error("Error fetching transactions:", error);
         return;
       }
 
-      let filteredData = data || [];
+      const user = session.user;
+      setCurrentUser(user);
+      setSelectedUserEmail(user.email || null);
 
-      const today = new Date().toISOString().split("T")[0];
-      const yesterday = new Date(Date.now() - 86400000)
-        .toISOString()
-        .split("T")[0];
+      // Fetch Profiles & Transactions sekaligus dalam satu flow inisialisasi
+      try {
+        // 1. Fetch Profiles
+        const { data: profiles } = await supabase
+          .from("profiles")
+          .select("id, email, nama");
 
-      if (filterType === "today")
-        filteredData = filteredData.filter((t) => t.tanggal === today);
-      else if (filterType === "yesterday")
-        filteredData = filteredData.filter((t) => t.tanggal === yesterday);
-      else if (filterType === "custom")
-        filteredData = filteredData.filter((t) => t.tanggal === customDate);
+        const baseList = profiles || [];
+        const isMeInList = baseList.some((u) => u.email === user.email);
+        const myProfile = {
+          id: user.id,
+          email: user.email || "",
+          nama: user.user_metadata?.nama || user.email?.split("@")[0] || "Saya",
+        };
 
-      setTransactions(filteredData);
+        const finalUsers = isMeInList ? baseList : [...baseList, myProfile];
+        setAllUsers(finalUsers);
+
+        // 2. Fetch Transactions (Gunakan myProfile.id secara langsung untuk kecepatan)
+        const { data: transactionsData } = await supabase
+          .from("transactions")
+          .select("*")
+          .eq("user_id", user.id)
+          .order("tanggal", { ascending: false })
+          .order("created_at", { ascending: false });
+
+        setTransactions(transactionsData || []);
+      } catch (err) {
+        console.error("Initialization error:", err);
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    initDashboard();
+
+    // Realtime Listener yang hanya mengupdate state lokal tanpa re-fetch total
+    const channel = supabase
+      .channel("dashboard_realtime")
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "transactions" },
+        (payload) => {
+          const newTx = payload.new as Transaction;
+          setTransactions((prev) =>
+            [newTx, ...prev].sort(
+              (a, b) =>
+                new Date(b.tanggal).getTime() - new Date(a.tanggal).getTime(),
+            ),
+          );
+        },
+      )
+      .on(
+        "postgres_changes",
+        { event: "DELETE", schema: "public", table: "transactions" },
+        (payload) => {
+          setTransactions((prev) =>
+            prev.filter((tx) => tx.id !== payload.old.id),
+          );
+        },
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, []); // Array dependensi kosong: HANYA jalan sekali saat mount
+
+  const fetchTransactions = async () => {
+    // Guard Clause Mutlak
+    if (!currentUser?.id) return;
+
+    try {
+      setLoading(true);
+      const targetUser =
+        allUsers.find((u) => u.email === selectedUserEmail) || currentUser;
+
+      const { data, error } = await supabase
+        .from("transactions")
+        .select("*")
+        .eq("user_id", targetUser.id)
+        .order("tanggal", { ascending: false })
+        .order("created_at", { ascending: false });
+
+      if (error || !data || data.length === 0) {
+        setTransactions([]);
+        return;
+      }
+
+      setTransactions(data);
     } catch (err) {
-      console.error(err);
+      console.error("Fetch error:", err);
+      setTransactions([]);
     } finally {
       setLoading(false);
     }
   };
+
+  // Tambahkan useEffect terpisah khusus untuk perubahan filter/user yang jarang terjadi
+  useEffect(() => {
+    if (currentUser) {
+      fetchTransactions();
+    }
+  }, [selectedUserEmail, filterType, customDate]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
